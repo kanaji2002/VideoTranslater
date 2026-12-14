@@ -1,4 +1,40 @@
-from vt.inpaint_providers import check_filled, plan_windows, select_output
+from vt.inpaint_providers import ReplicateProPainterProvider, check_filled, plan_windows, select_output
+
+
+def test_replicate_prediction_fp16_default_and_override(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    cases = [
+        (None, {"fp16": False}),
+        ({}, {"fp16": False}),
+        ({"subvideo_length": 50}, {"fp16": False, "subvideo_length": 50}),
+        ({"fp16": True}, {"fp16": True}),
+    ]
+
+    for extra_inputs, expected in cases:
+        captured = {}
+
+        class Response:
+            status_code = 200
+            ok = True
+
+            def json(self):
+                return {"status": "succeeded", "output": "https://example.com/output.mp4"}
+
+        def post(url, headers, json, timeout):
+            captured.update(json["input"])
+            return Response()
+
+        monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(post=post))
+        provider = ReplicateProPainterProvider.__new__(ReplicateProPainterProvider)
+        provider.conf = {"version": "test-version"}
+        if extra_inputs is not None:
+            provider.conf["extra_inputs"] = extra_inputs
+        provider.headers = {}
+
+        assert provider._predict("video-url", "mask-url") == "https://example.com/output.mp4"
+        assert captured == {"video": "video-url", "mask": "mask-url", **expected}
 
 
 def test_window_adds_context_and_aligned_crop():
