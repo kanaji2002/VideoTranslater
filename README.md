@@ -139,4 +139,4 @@ python docs/architecture/make_drawio.py  # draw.io
 - 縦書きテロップや、装飾の強いテロップ (色・フォント) の再現
 
 <!-- Copilot review test -->
-<!-- Copilot review test -->
+
