@@ -124,7 +124,7 @@ def _overlaps(a: tuple, b: tuple) -> bool:
 
 
 def plan_windows(regions: list[dict], fps: float, n_frames: int, size: tuple[int, int],
-                 *, context_sec: float = 2.0, pad_px: int = 48, max_sec: float = 5.0) -> list[dict]:
+                 *, context_sec: float = 2.0, pad_px: int = 48, max_sec: float = 10.0) -> list[dict]:
     """テロップごとに ProPainter へ渡す範囲 (前後の文脈を含むフレーム範囲 + 周囲を含む切り抜き) を決める。
 
     動画全体を GPU に載せるとメモリが足りないため、テロップの周辺だけを切り出して処理する。
@@ -213,7 +213,9 @@ def inpaint_by_windows(video: Path, regions: list[dict], out: Path, work_dir: Pa
     media.run(["ffmpeg", "-y", "-i", str(video), "-vsync", "0", str(frames_dir / "%06d.png")])
     files = sorted(frames_dir.glob("*.png"))
     fps = info["fps"]
-    windows = plan_windows(regions, fps, len(files), (info["width"], info["height"]))
+    # 1 回に送る長さ (秒)。長いほど依頼回数は減るが、GPU メモリを多く使う
+    windows = plan_windows(regions, fps, len(files), (info["width"], info["height"]),
+                           max_sec=float(os.environ.get("INPAINT_WINDOW_SEC", "10")))
 
     def active(win: dict, idx: int) -> list[tuple]:
         """そのフレームで消す枠。マスクは前後の文脈部分にも付ける (分割の境目で消し方がそろうように)。"""
@@ -295,6 +297,54 @@ class ProPainterLocalProvider:
         inpaint_by_windows(video, regions, out, work_dir, run_window)
 
 
+def select_output(output) -> str:
+    """Replicate の出力 (URL 1 つ / 一覧 / 辞書) から、文字を消した動画の URL を選ぶ。
+
+    ProPainter は「マスクを重ねた入力」と「補間後の動画 (inpaint_out)」の両方を返すことがあるので、
+    名前に inpaint / out / result を含むものを優先し、mask / masked を含むものは避ける。
+    """
+    import logging
+
+    if isinstance(output, str):
+        urls = [output]
+    elif isinstance(output, dict):
+        urls = [v for v in output.values() if isinstance(v, str)]
+    else:
+        urls = [u for u in output if isinstance(u, str)]
+    logging.getLogger("vt").info("replicate outputs: %s", urls)
+    if not urls:
+        raise RuntimeError(f"replicate の出力に動画がありません: {output!r}")
+
+    def name(u: str) -> str:
+        return u.rsplit("/", 1)[-1].split("?")[0].lower()
+
+    for u in urls:
+        if "inpaint" in name(u):
+            return u
+    rest = [u for u in urls if "mask" not in name(u)]
+    return (rest or urls)[-1]
+
+
+def check_filled(frames: list[Path], masks: list[Path], label: str = "") -> None:
+    """消した部分が黒一色 (= 補間されていない) なら止める。黒い四角のまま公開しないため。"""
+    import numpy as np
+    from PIL import Image
+
+    active = [i for i, m in enumerate(masks) if np.asarray(Image.open(m)).max() > 127]
+    if not active or not frames:
+        return
+    i = active[len(active) // 2]
+    k = min(len(frames) - 1, round(i * len(frames) / len(masks)))
+    m = np.asarray(Image.open(masks[i])) > 127
+    f = np.asarray(Image.open(frames[k]).convert("L").resize(m.shape[::-1]))
+    region = f[m]
+    if region.size and region.mean() < 20 and region.std() < 6:
+        raise RuntimeError(
+            f"replicate の結果 ({label}) で、消した部分が黒一色になっています (平均 {region.mean():.1f})。"
+            "補間後の動画ではない出力を受け取っている可能性があります"
+        )
+
+
 class ReplicateProPainterProvider:
     """Replicate の ProPainter (jd7h/propainter) を呼ぶ。
 
@@ -328,7 +378,22 @@ class ReplicateProPainterProvider:
         import requests
 
         inputs = {self.conf.get("video_field", "video"): video_url, self.conf.get("mask_field", "mask"): mask_url}
-        resp = requests.post(self.api, headers=self.headers, json={"version": self.conf["version"], "input": inputs}, timeout=60)
+        # モデルの追加パラメータ。fp16 (半精度) のままだと短い切り抜き動画で
+        # 「Input type (FloatTensor) and weight type (HalfTensor)」エラーになるため、既定で切る。
+        # シークレットの "extra_inputs" で上書きできる (例: {"fp16": true, "subvideo_length": 50})
+        inputs["fp16"] = False
+        inputs.update(self.conf.get("extra_inputs") or {})
+        body = {"version": self.conf["version"], "input": inputs}
+        for attempt in range(30):
+            resp = requests.post(self.api, headers=self.headers, json=body, timeout=60)
+            if resp.status_code != 429:
+                break
+            # 回数制限 (残高 $5 未満だと 1 分 6 回・同時 1 件)。言われた秒数だけ待って送り直す
+            try:
+                wait = float(resp.json().get("retry_after", 10))
+            except ValueError:
+                wait = 10.0
+            time.sleep(min(60.0, wait + 1 + attempt))
         if not resp.ok:
             # 402 (残高・支払い) や 422 (入力・バージョン違い) の理由は本文に入っているので、エラーに含める
             raise RuntimeError(f"replicate {resp.status_code}: {resp.text[:500]}")
@@ -341,8 +406,7 @@ class ReplicateProPainterProvider:
             pred = requests.get(pred["urls"]["get"], headers=self.headers, timeout=60).json()
         if pred["status"] != "succeeded":
             raise RuntimeError(f"replicate prediction {pred['status']}: {pred.get('error')}")
-        output = pred["output"]
-        return output if isinstance(output, str) else output[-1]
+        return select_output(pred["output"])
 
     def remove_text(self, video: Path, regions: list[dict], out: Path, work_dir: Path) -> None:
         """動画全体を送ると GPU のメモリが足りないので、テロップ周辺の短い切り抜き動画ごとに送る。"""
@@ -364,9 +428,12 @@ class ReplicateProPainterProvider:
                 with open(result, "wb") as f:
                     for chunk in dl.iter_content(1 << 20):
                         f.write(chunk)
+            self._presign(result, f"{prefix}/{job.name}/result.mp4")  # 確認用に S3 へ残す
             (job / "res").mkdir(exist_ok=True)
             media.run(["ffmpeg", "-y", "-i", str(result), "-vsync", "0", str(job / "res" / "%05d.png")])
-            return sorted((job / "res").glob("*.png"))
+            frames = sorted((job / "res").glob("*.png"))
+            check_filled(frames, sorted(mask_dir.glob("*.png")), job.name)
+            return frames
 
         inpaint_by_windows(video, regions, out, work_dir, run_window,
                            parallel=int(os.environ.get("REPLICATE_PARALLEL", "4")))
