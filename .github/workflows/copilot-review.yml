@@ -1,23 +1,22 @@
-# PRが作成されたら、Copilotのライセンスを持つ kanaji1314 として Copilot にレビューを依頼する。
-# 手動依頼の消費（AIクレジット）は「依頼者」に計上されるため、PR作成者に Copilot が無くても動く。
+# PRが作成されたら、COPILOT_REVIEW_TOKEN の持ち主として Copilot にレビューを依頼する。
+# レビューの消費（AIクレジット）は依頼者（トークンの持ち主）に計上される。
 #
 # 事前準備:
-#   kanaji1314 で classic PAT を作成（scope: repo）し、
+#   Copilot のコードレビューを含むプランのアカウントで classic PAT（scope: repo）を作り、
 #   このリポジトリの Secrets に COPILOT_REVIEW_TOKEN として登録する。
 #
 # 再レビューしたいときは PR に "copilot-review" ラベルを付ける。
+#
+# pull_request_target を使うのは、コンフリクトのある PR でも動かすため。
+# PR のコードは checkout も実行もしない（API を呼ぶだけ）ので、この形で安全に使える。
 name: Copilot review
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, reopened, ready_for_review, labeled]
 
 permissions:
   contents: read
-
-concurrency:
-  group: copilot-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 jobs:
   request-review:
@@ -25,6 +24,11 @@ jobs:
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event.action != 'labeled' || github.event.label.name == 'copilot-review')
+    # 条件に合ったジョブだけが並ぶよう、concurrency はジョブ単位にする。
+    # 重複依頼は API が 409 を返すので、実行中の依頼はキャンセルしない。
+    concurrency:
+      group: copilot-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Request review from Copilot
