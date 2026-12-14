@@ -1,0 +1,57 @@
+# PRが作成されたら、Copilotのライセンスを持つ kanaji1314 として Copilot にレビューを依頼する。
+# 手動依頼の消費（AIクレジット）は「依頼者」に計上されるため、PR作成者に Copilot が無くても動く。
+#
+# 事前準備:
+#   kanaji1314 で classic PAT を作成（scope: repo）し、
+#   このリポジトリの Secrets に COPILOT_REVIEW_TOKEN として登録する。
+#
+# 再レビューしたいときは PR に "copilot-review" ラベルを付ける。
+name: Copilot review
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: copilot-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  request-review:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'labeled' || github.event.label.name == 'copilot-review')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request review from Copilot
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_REVIEW_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set +e
+          out=$(gh api --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${REPO}/pulls/${PR_NUMBER}/copilot-code-review" \
+            -f review_effort=balanced 2>&1)
+          status=$?
+          echo "$out"
+          if [ $status -ne 0 ]; then
+            if echo "$out" | grep -q "HTTP 409"; then
+              echo "Copilot review is already requested. Skipping."
+              exit 0
+            fi
+            exit $status
+          fi
+
+      - name: Remove trigger label
+        if: github.event.action == 'labeled'
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_REVIEW_TOKEN }}
+        run: |
+          gh api --method DELETE \
+            "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/copilot-review" || true
