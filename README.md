@@ -137,3 +137,5 @@ python docs/architecture/make_drawio.py  # draw.io
 - 専用ツール API の仕様に合わせた `HttpInpaintProvider` の実装
 - Bedrock 用 IAM 権限をモデル ARN に絞る
 - 縦書きテロップや、装飾の強いテロップ (色・フォント) の再現
+
+<!-- Copilot review test -->
