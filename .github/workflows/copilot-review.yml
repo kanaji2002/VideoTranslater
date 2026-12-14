@@ -1,0 +1,61 @@
+# PRが作成されたら、COPILOT_REVIEW_TOKEN の持ち主として Copilot にレビューを依頼する。
+# レビューの消費（AIクレジット）は依頼者（トークンの持ち主）に計上される。
+#
+# 事前準備:
+#   Copilot のコードレビューを含むプランのアカウントで classic PAT（scope: repo）を作り、
+#   このリポジトリの Secrets に COPILOT_REVIEW_TOKEN として登録する。
+#
+# 再レビューしたいときは PR に "copilot-review" ラベルを付ける。
+#
+# pull_request_target を使うのは、コンフリクトのある PR でも動かすため。
+# PR のコードは checkout も実行もしない（API を呼ぶだけ）ので、この形で安全に使える。
+name: Copilot review
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  request-review:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'labeled' || github.event.label.name == 'copilot-review')
+    # 条件に合ったジョブだけが並ぶよう、concurrency はジョブ単位にする。
+    # 重複依頼は API が 409 を返すので、実行中の依頼はキャンセルしない。
+    concurrency:
+      group: copilot-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request review from Copilot
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_REVIEW_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set +e
+          out=$(gh api --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${REPO}/pulls/${PR_NUMBER}/copilot-code-review" \
+            -f review_effort=balanced 2>&1)
+          status=$?
+          echo "$out"
+          if [ $status -ne 0 ]; then
+            if echo "$out" | grep -q "HTTP 409"; then
+              echo "Copilot review is already requested. Skipping."
+              exit 0
+            fi
+            exit $status
+          fi
+
+      - name: Remove trigger label
+        if: github.event.action == 'labeled'
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_REVIEW_TOKEN }}
+        run: |
+          gh api --method DELETE \
+            "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/copilot-review" || true
